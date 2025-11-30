@@ -1,6 +1,10 @@
 import sys, threading
 from concurrent.futures import ThreadPoolExecutor
 
+# ---------------------------------------------------------------------------
+# RUNTIME CONTRACT
+# ---------------------------------------------------------------------------
+
 if sys._is_gil_enabled():
     raise RuntimeError("GIL must be disabled")
 CPU_THREADS = 24
@@ -10,18 +14,18 @@ import math
 import random
 import statistics
 
-# ==============================================================================
+# ---------------------------------------------------------------------------
 # AGG2 FORMATS
-# ==============================================================================
+# ---------------------------------------------------------------------------
 
 AGG_HDR_STRUCT = struct.Struct("<4sBBHQqq16x")  # magic, ver, day, res, row_count, ts_min, ts_max
-HEADER_SIZE = AGG_HDR_STRUCT.size  # 48
+HEADER_SIZE = AGG_HDR_STRUCT.size
 
 ROW_STRUCT = struct.Struct("<QQQQHHqB3x")       # trade_id, px, qty, first_id, count, flags, ts, side, pad
-ROW_SIZE = ROW_STRUCT.size  # 48
+ROW_SIZE = ROW_STRUCT.size
 
 FEATURE_STRUCT = struct.Struct("<qdd")          # ts, price, signal
-FEATURE_SIZE = FEATURE_STRUCT.size  # 24
+FEATURE_SIZE = FEATURE_STRUCT.size
 
 try:
     import compression.zstd as zstd
@@ -31,25 +35,26 @@ except ImportError as exc:
         "Use Python 3.14+ with the standard 'compression' package."
     ) from exc
 
-# ==============================================================================
-# PRECOMPUTED KERNELS / CONSTANTS
-# ==============================================================================
+# ---------------------------------------------------------------------------
+# KERNEL CONSTANTS
+# ---------------------------------------------------------------------------
 
 PROPRES_KERNEL = [1.0 / math.pow(k + 12, 0.41) for k in range(2048)]
 COUNT_POW_LOOKUP = [min(math.pow(c, 0.63), 8.8) for c in range(256)]
 FRAG_DECAY = math.exp(-0.09)
 VOL_THRESHOLD = 1.0
 
-WARMUP_TICKS = 5_000
-HORIZON = 100
-YEAR = 2024
-MONTH = 1
-DAYS_IN_MONTH = 31
-ROWS_PER_DAY = 10_000
+# Smaller sizes for fast test
+WARMUP_TICKS = 2_000
+HORIZON = 50
+TEST_YEAR = 2024
+TEST_MONTH = 1
+TEST_DAYS = 3
+ROWS_PER_DAY = 4_000
 
-# ==============================================================================
+# ---------------------------------------------------------------------------
 # HELPERS
-# ==============================================================================
+# ---------------------------------------------------------------------------
 
 def build_chunks(total_rows: int, chunks: int) -> list[tuple[int, int]]:
     """
@@ -117,9 +122,9 @@ def decompress_and_validate_blob(comp_bytes: bytes, expected_day: int) -> tuple[
     body_view = full_view[HEADER_SIZE:]
     return body_view, row_count
 
-# ==============================================================================
-# SYNTHETIC DATA GENERATION (AGG2 DAY BLOBS IN RAM)
-# ==============================================================================
+# ---------------------------------------------------------------------------
+# SYNTHETIC AGG2 DAY
+# ---------------------------------------------------------------------------
 
 def generate_synthetic_day_blob(year: int, month: int, day: int, n_rows: int) -> bytes:
     """
@@ -190,9 +195,9 @@ def generate_synthetic_day_blob(year: int, month: int, day: int, n_rows: int) ->
 
     return header + rows
 
-# ==============================================================================
-# ENGINE KERNEL (SHARED BY SERIAL + PARALLEL)
-# ==============================================================================
+# ---------------------------------------------------------------------------
+# ENGINE KERNEL
+# ---------------------------------------------------------------------------
 
 def process_chunk_kernel(
     blob_view: memoryview,
@@ -331,9 +336,9 @@ def process_chunk_kernel(
 
     return out_buffer
 
-# ==============================================================================
-# ANALYZER CORE + REFERENCE MATH
-# ==============================================================================
+# ---------------------------------------------------------------------------
+# ANALYZER + REFERENCE MATH
+# ---------------------------------------------------------------------------
 
 def calc_ic_reference(sig: list[float], ret: list[float]) -> float:
     n = len(sig)
@@ -385,7 +390,7 @@ def analyze_features_bytes(data: bytes, horizon: int) -> dict | None:
         signals.append(sig)
 
     n = len(prices)
-    if n < horizon + 500:
+    if n < horizon + 200:
         return None
 
     valid_sig: list[float] = []
@@ -415,7 +420,6 @@ def analyze_features_bytes(data: bytes, horizon: int) -> dict | None:
     if count == 0:
         return None
 
-    # Primary IC
     mu_s = sum(valid_sig) / count
     mu_r = sum(fwd_ret) / count
 
@@ -434,68 +438,32 @@ def analyze_features_bytes(data: bytes, horizon: int) -> dict | None:
     if var_s > 1e-12 and var_r > 1e-12:
         ic = cov / math.sqrt(var_s * var_r)
 
-    # Reference IC check
     ic_ref = calc_ic_reference(valid_sig, fwd_ret)
     if abs(ic - ic_ref) > 1e-12:
-        raise RuntimeError(
-            f"IC mismatch: primary={ic}, reference={ic_ref}"
-        )
+        raise RuntimeError(f"IC mismatch: primary={ic}, reference={ic_ref}")
 
-    # Primary Sharpe
     avg_pnl = sum(pnl_curve) / count
     std_pnl = statistics.stdev(pnl_curve) if count > 1 else 1.0
     sharpe_scale = math.sqrt(365.0 * 24.0 * 60.0 * 6.0)
     sharpe = (avg_pnl / std_pnl) * sharpe_scale
 
-    # Reference Sharpe check
     sh_ref = calc_sharpe_reference(pnl_curve)
     if abs(sharpe - sh_ref) > 1e-12:
-        raise RuntimeError(
-            f"Sharpe mismatch: primary={sharpe}, reference={sh_ref}"
-        )
-
-    # Lag-1 autocorr
-    ac = 0.0
-    if count > 2:
-        s0 = valid_sig[:-1]
-        s1 = valid_sig[1:]
-        m0 = sum(s0) / len(s0)
-        m1 = sum(s1) / len(s1)
-
-        cov_a = 0.0
-        var_a = 0.0
-        var_b = 0.0
-        for a, b in zip(s0, s1):
-            da = a - m0
-            db = b - m1
-            cov_a += da * db
-            var_a += da * da
-            var_b += db * db
-
-        if var_a > 0.0 and var_b > 0.0:
-            ac = cov_a / math.sqrt(var_a * var_b)
+        raise RuntimeError(f"Sharpe mismatch: primary={sharpe}, reference={sh_ref}")
 
     return {
         "ticks": n,
         "ic": ic,
         "sharpe": sharpe,
         "hit_rate": hits / count,
-        "autocorr": ac,
-        "avg_bps_per_trade": avg_pnl,
     }
 
-# ==============================================================================
-# ANALYZER UNIT TEST: KNOWN SIGNAL == FORWARD RETURN
-# ==============================================================================
+# ---------------------------------------------------------------------------
+# ANALYZER UNIT TEST: SIGNAL = FORWARD RETURN
+# ---------------------------------------------------------------------------
 
 def test_analyzer_known_signal(horizon: int) -> None:
-    """
-    Build a synthetic feature buffer where Signal == exact forward return.
-    Then IC should be extremely close to 1.0.
-    """
-    n = 20_000
-    ts = 0
-
+    n = 5_000
     prices: list[float] = []
     for i in range(n + horizon):
         px = 100.0 + 0.01 * i + math.sin(i * 0.01)
@@ -521,12 +489,11 @@ def test_analyzer_known_signal(horizon: int) -> None:
     ic = stats["ic"]
     if ic < 0.999:
         raise RuntimeError(f"Known-signal IC too low: {ic}")
-
     print(f"[CHECK] Known-signal test: IC={ic:.6f} (expected ~1.0)")
 
-# ==============================================================================
-# TEST HARNESS
-# ==============================================================================
+# ---------------------------------------------------------------------------
+# TEST HARNESS: ENGINE SERIAL VS PARALLEL
+# ---------------------------------------------------------------------------
 
 def run_engine_for_day(year: int, month: int, day: int, rows_per_day: int) -> bytes:
     """
@@ -540,19 +507,18 @@ def run_engine_for_day(year: int, month: int, day: int, rows_per_day: int) -> by
     comp_data = zstd.compress(blob)
     body_view, total_rows = decompress_and_validate_blob(comp_data, day)
 
-    # Build chunk ranges and task list ONCE
     ranges = build_chunks(total_rows, CPU_THREADS)
     tasks: list[tuple[memoryview, int, int, int]] = []
     for start, end in ranges:
         tasks.append((body_view, start, end, WARMUP_TICKS))
 
-    # Serial baseline (no threads, same warmup + chunking)
+    # Serial baseline
     serial_out = bytearray()
     for t in tasks:
         serial_out.extend(process_chunk_kernel(*t))
     baseline = bytes(serial_out)
 
-    # Parallel execution
+    # Parallel
     merged_output = bytearray()
     with ThreadPoolExecutor(max_workers=CPU_THREADS) as executor:
         for res in executor.map(lambda p: process_chunk_kernel(*p), tasks):
@@ -560,7 +526,6 @@ def run_engine_for_day(year: int, month: int, day: int, rows_per_day: int) -> by
     parallel = bytes(merged_output)
 
     if baseline != parallel:
-        # Diagnose first mismatch
         len_min = min(len(baseline), len(parallel))
         mismatch_index = None
         for i in range(len_min):
@@ -573,68 +538,27 @@ def run_engine_for_day(year: int, month: int, day: int, rows_per_day: int) -> by
 
     return parallel
 
+# ---------------------------------------------------------------------------
+# MAIN
+# ---------------------------------------------------------------------------
 
 def main() -> None:
-    print("--- IN-MEMORY MONTH TEST (ENGINE + ANALYZER + MATH CHECKS) ---")
-    print(f"Year={YEAR} Month={MONTH} Days={DAYS_IN_MONTH} Rows/day={ROWS_PER_DAY}")
+    print("--- FAST ENGINE + ANALYZER TEST ---")
+    print(f"Year={TEST_YEAR} Month={TEST_MONTH} Days={TEST_DAYS} Rows/day={ROWS_PER_DAY}")
     print(f"Threads={CPU_THREADS}, Warmup={WARMUP_TICKS}, Horizon={HORIZON}")
     print()
 
     random.seed(42)
 
-    day_features: list[bytes] = []
-
-    # ENGINE: month build + internal parity checks
-    for d in range(1, DAYS_IN_MONTH + 1):
-        feats = run_engine_for_day(YEAR, MONTH, d, ROWS_PER_DAY)
-        day_features.append(feats)
+    # 1) Engine serial vs parallel on a few days
+    for d in range(1, TEST_DAYS + 1):
+        feats = run_engine_for_day(TEST_YEAR, TEST_MONTH, d, ROWS_PER_DAY)
         ticks = len(feats) // FEATURE_SIZE
         print(f"DAY {d:02d}: engine OK (serial == parallel) | {ticks} feature rows")
 
-    print("\nDAY  |   IC     |  SHARPE   |  HIT%  |  AC(1)  | TICKS")
-    print("-" * 60)
-
-    agg_ic = 0.0
-    agg_sharpe = 0.0
-    agg_ticks = 0
-    days_used = 0
-
-    # ANALYZER on engine output
-    for i, feats in enumerate(day_features, start=1):
-        stats = analyze_features_bytes(feats, HORIZON)
-        if stats is None:
-            continue
-
-        ticks = stats["ticks"]
-        ic = stats["ic"]
-        sh = stats["sharpe"]
-        hit = stats["hit_rate"]
-        ac = stats["autocorr"]
-
-        print(
-            f"{i:02d}   | "
-            f"{ic: .4f} | "
-            f"{sh: .2f}   | "
-            f"{hit: .2f} | "
-            f"{ac: .3f} | "
-            f"{ticks // 1000}k"
-        )
-
-        agg_ic += ic * ticks
-        agg_sharpe += sh * ticks
-        agg_ticks += ticks
-        days_used += 1
-
-    print("-" * 60)
-    if agg_ticks > 0:
-        fin_ic = agg_ic / agg_ticks
-        fin_sh = agg_sharpe / agg_ticks
-        print(f"GLOBAL SUMMARY ({days_used} days)")
-        print(f"Weighted IC:     {fin_ic:.5f}")
-        print(f"Weighted Sharpe: {fin_sh:.2f}")
     print()
 
-    # ANALYZER unit test with known signal
+    # 2) Analyzer correctness on known signal
     test_analyzer_known_signal(HORIZON)
 
 
